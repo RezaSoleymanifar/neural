@@ -80,7 +80,7 @@ class DataFetcher():
             if asset_class == AssetClass.US_EQUITY:
 
                 client = self.client.clients['stocks']
-                downloader = client.get_stocks_bars
+                downloader = client.get_stock_bars
                 request = StockBarsRequest
                 
             elif asset_class == AssetClass.CRYPTO:
@@ -90,6 +90,34 @@ class DataFetcher():
                 request = CryptoBarsRequest
                 
             return downloader, request
+
+    def download_dataset(
+        self,
+        dataset_type: DatasetType,
+        symbols: List[str],
+        asset_class: AssetClass,
+        resolution: str,
+        start: datetime,
+        end: datetime,
+    ) -> None:
+        
+
+        resolution = to_timeframe(resolution)
+
+        asset_class = self._validate_symbols(symbols)
+
+        data_fetcher = DataFetcher(self.client)
+
+        downloader, request = data_fetcher.get_downloader_and_request(
+            dataset_type=dataset_type, 
+            asset_class=asset_class)
+
+        data = downloader(request(
+            symbol_or_symbols=symbols,
+            timeframe=resolution, 
+            start=start, end=end))
+        
+        return data.df
         
     def download_dataset_to_hdf5(
         self,
@@ -103,29 +131,14 @@ class DataFetcher():
         ) -> None:
 
         validate_path(file_path=file_path)
-        
-        # converts to expected input formats
-        if end_date == datetime.today():
-            raise ValueError(
-            'Today\'s data is only available through streaming.')
+
         
 
-        if not os.path.exists(file_path):
-            raise ValueError(f'Path {file_path} does not exist.')
-        
-    
-        resolution = to_timeframe(resolution)
-
+        asset_class = self._validate_symbols(symbols)
         # API produces results in sorted order of symbols
         symbols = sorted(symbols)
 
-        asset_class = self._validate_symbols(symbols)
-
-        data_fetcher = DataFetcher(self.client)
-
-        downloader, request = data_fetcher.get_downloader_and_request(
-            dataset_type = dataset_type, asset_class = asset_class)
-
+        # getting target market schedule
         if asset_class == AssetClass.US_EQUITY:
             calendar = Calendar(calendar_type= Calendar.NYSE)
         
@@ -135,35 +148,37 @@ class DataFetcher():
         schedule = calendar.get_schedule(start_date=start_date, end_date=end_date)
         time_zone = calendar.get_time_zone()
 
+
+        if len(schedule) == 0:
+            raise ValueError(
+            'No market hours in date range provided.')
+
         # shows dataset download progress bar
         progress_bar_ = progress_bar(total=len(schedule))
+
 
         logger.info(
             f"Downloading dataset for {len(self.symbols)} symbols | resolution: {resolution} |"
             f" {len(schedule)} working days from {start_date} to {end_date}"
         )
 
-        # cache and download data day by day
-        for _, day in schedule:
+        # fetches data on a daily basis
+        for market_open, market_close in schedule.values:
             
-            market_open = day['market_open']
-            market_close = day['market_close']
-
-
-            bars = downloader(
-                request(symbol_or_symbols=symbols, timeframe=resolution,
-                start=market_open, end=market_close))
-
-            bars = bars.tz_convert(time_zone)
+            dataset = self.download_dataset(
+                dataset_type=dataset_type, 
+                symbols=symbols, 
+                asset_class=asset_class,
+                resolution= resolution, 
+                start_date=market_open, 
+                market_close=market_close)
             
-            if bars['symbol'].nunique() != symbols:
-                pass
-
+            # dataset = dataset.tz_convert(time_zone)
 
             features_df = pd.concat(
                 [DataProcessor.resample_and_forward_fill(data = group[1],
                 open = market_open, close = market_close, resolution = resolution)
-                for group in bars.groupby('symbol')],
+                for group in dataset.groupby('symbol')],
                 axis=1)
 
 
@@ -172,7 +187,7 @@ class DataFetcher():
 
             if len(missing_symbols) != 0:
                 raise ValueError(
-                f'No data for symbols {missing_symbols} on {start_date}.')
+                f'No data for symbols {missing_symbols} in {market_open}, {market_close} time range.')
 
             features_df = features_df.select_dtypes(include=np.number)
             column_schema = create_column_schema(
